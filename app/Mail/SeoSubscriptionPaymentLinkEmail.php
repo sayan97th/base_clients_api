@@ -13,6 +13,7 @@ use Illuminate\Queue\SerializesModels;
  * a period is collected by payment link instead of the card on file: the
  * client opens the link and pays with any card, no login or saved card
  * needed. Sending it again for the same period is a friendly reminder.
+ * With months above 1 the invoice bills several months ahead at once.
  */
 class SeoSubscriptionPaymentLinkEmail extends Mailable
 {
@@ -32,6 +33,7 @@ class SeoSubscriptionPaymentLinkEmail extends Mailable
         public string $payment_url,
         public string $support_url,
         public bool $is_reminder = false,
+        public int $months = 1,
     ) {
         $this->onQueue('emails');
     }

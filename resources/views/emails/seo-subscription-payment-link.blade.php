@@ -64,9 +64,12 @@
 
         $chip    = $is_reminder ? '&#128276;&nbsp; Friendly reminder' : '&#129534;&nbsp; New invoice';
         $title   = $is_reminder ? 'Your invoice is still waiting' : 'Your ' . $period_label . ' invoice is ready';
+        $months_count = (int) ($months ?? 1);
         $lead    = $is_reminder
             ? 'Just a quick nudge, the invoice for your SEO subscription is still open. You can pay it in about a minute.'
-            : 'Here is the invoice for this month of your SEO subscription. Pay it securely online in about a minute.';
+            : ($months_count > 1
+                ? 'Here is the invoice to pay ' . $months_count . ' months of your SEO subscription in advance. Pay it securely online in about a minute.'
+                : 'Here is the invoice for this month of your SEO subscription. Pay it securely online in about a minute.');
         $preview = $is_reminder
             ? 'Reminder: your ' . $amount . ' invoice for ' . $period_label . ' is still open. Pay it securely online in a minute.'
             : 'Your ' . $plan_name . ' invoice for ' . $period_label . ' is ready: ' . $amount . '. Pay it securely online, no login needed.';

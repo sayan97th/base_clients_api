@@ -19,6 +19,7 @@ use App\Models\User;
 use App\Support\BillingCalendar;
 use App\Support\FrontendUrl;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -50,6 +51,13 @@ use Illuminate\Support\Str;
  * valid one and only sends the link when there is not, or when the card was
  * declined and no more retries are left.
  *
+ * An admin can also send a payment link at any time for up to
+ * MAX_PAYMENT_LINK_MONTHS upcoming months, so a client can pay ahead. All the
+ * months go on one invoice (one line per month) and every period on it is
+ * marked paid when that invoice is paid. Charging one of those months by card
+ * or recording it as paid outside the portal voids the shared invoice, and
+ * the other months are billed again on their own dates.
+ *
  * When client emails are enabled (client_emails_enabled), the client gets a
  * payment confirmation, a payment failed notice (first and final failure
  * only) and an optional reminder a few days before each renewal. With client
@@ -66,6 +74,9 @@ use Illuminate\Support\Str;
  */
 class SeoSubscriptionBillingService
 {
+    /** Most upcoming months one payment link can bill, so a client can pay ahead. */
+    public const MAX_PAYMENT_LINK_MONTHS = 3;
+
     /** Days to wait before each automatic retry of a declined renewal. */
     public const RETRY_SCHEDULE_DAYS = [3, 5, 7];
 
@@ -255,6 +266,46 @@ class SeoSubscriptionBillingService
             ->get();
     }
 
+    /**
+     * Every invoice issued for this subscription, newest period first, for
+     * the admin subscription page. An invoice that bills several months
+     * ahead is listed once, with the months it covers.
+     */
+    public function subscriptionInvoices(SeoPackageSubscription $subscription): array
+    {
+        $charges = $subscription->charges()
+            ->whereNotNull('invoice_id')
+            ->get(['id', 'invoice_id', 'period_start', 'status', 'paid_at']);
+
+        if ($charges->isEmpty()) {
+            return [];
+        }
+
+        return Invoice::whereIn('id', $charges->pluck('invoice_id')->unique()->values())
+            ->get(['id', 'unique_id', 'invoice_number', 'status', 'total_amount', 'payment_method', 'date_issued', 'date_paid'])
+            ->map(function (Invoice $invoice) use ($charges) {
+                $covered = $charges->where('invoice_id', $invoice->id)->sortBy(fn ($charge) => $charge->period_start->timestamp)->values();
+                $paid_at = $invoice->date_paid ?? $covered->pluck('paid_at')->filter()->first();
+
+                return [
+                    'id'             => $invoice->id,
+                    'unique_id'      => $invoice->unique_id,
+                    'invoice_number' => (string) $invoice->invoice_number,
+                    'status'         => $invoice->status,
+                    'total_amount'   => (float) $invoice->total_amount,
+                    'payment_method' => $invoice->payment_method,
+                    'issued_at'      => $invoice->date_issued ? Carbon::parse($invoice->date_issued)->toIso8601String() : null,
+                    'paid_at'        => $paid_at ? Carbon::parse($paid_at)->toIso8601String() : null,
+                    'period_start'   => $covered->first()?->period_start?->toDateString(),
+                    'period_label'   => $this->periodsLabel($covered),
+                    'months'         => $covered->count(),
+                ];
+            })
+            ->sortByDesc('period_start')
+            ->values()
+            ->all();
+    }
+
     // ── Client payment methods ──────────────────────────────────────────────
 
     /**
@@ -383,24 +434,29 @@ class SeoSubscriptionBillingService
             }
 
             // One row per period (unique index): reused by every retry.
-            $charge = $subscription->charges()
-                ->whereDate('period_start', $period_start->toDateString())
-                ->first()
-                ?? SeoSubscriptionCharge::create([
-                    'seo_package_subscription_id' => $subscription->id,
-                    'user_id'                     => $subscription->user_id,
-                    'period_start'                => $period_start->toDateString(),
-                    'period_end'                  => $subscription->periodEndFor($period_start)->toDateString(),
-                    'amount'                      => $subscription->monthly_price,
-                    'status'                      => SeoSubscriptionCharge::STATUS_PENDING,
-                    'trigger'                     => $trigger,
-                ]);
+            $charge = $this->periodCharge($subscription, $period_start, $trigger);
 
             if ($charge->isSucceeded()) {
                 // Defensive: the period was paid but the schedule did not move.
                 $this->advanceBillingDate($subscription, $charge);
 
                 return $this->result(false, "The {$charge->periodLabel()} period has already been paid.", 409, $charge);
+            }
+
+            // The month is on a payment link that bills several months ahead.
+            if ($this->isOnSharedOpenInvoice($charge)) {
+                if ($trigger === SeoSubscriptionCharge::TRIGGER_AUTOMATIC) {
+                    return $this->result(false, "{$charge->periodLabel()} is on a payment link for several months that is waiting for the client.", 409, $charge);
+                }
+
+                // The admin chose to charge this month by card instead.
+                $actor_name = $admin ? ($admin->full_name ?: $admin->email) : 'System';
+                $this->releaseInvoice(
+                    $charge->invoice_id,
+                    $admin,
+                    "Invoice voided because {$charge->periodLabel()} was charged to a card by {$actor_name}. The other months are billed again on their own dates.",
+                );
+                $charge->refresh();
             }
 
             $invoice = $this->resolvePeriodInvoice($subscription, $charge, $admin);
@@ -739,21 +795,21 @@ class SeoSubscriptionBillingService
                 return $this->result(false, "{$paid->periodLabel()} is already paid.", 409, $paid);
             }
 
-            $charge = $subscription->charges()
-                ->whereDate('period_start', $period_start->toDateString())
-                ->first()
-                ?? SeoSubscriptionCharge::create([
-                    'seo_package_subscription_id' => $subscription->id,
-                    'user_id'                     => $subscription->user_id,
-                    'period_start'                => $period_start->toDateString(),
-                    'period_end'                  => $subscription->periodEndFor($period_start)->toDateString(),
-                    'amount'                      => $subscription->monthly_price,
-                    'status'                      => SeoSubscriptionCharge::STATUS_PENDING,
-                    'trigger'                     => SeoSubscriptionCharge::TRIGGER_EXTERNAL,
-                ]);
+            $charge     = $this->periodCharge($subscription, $period_start, SeoSubscriptionCharge::TRIGGER_EXTERNAL);
+            $actor_name = $admin ? ($admin->full_name ?: $admin->email) : 'System';
+
+            // Only this month was paid outside: the shared invoice of a
+            // payment link for several months no longer matches what is owed.
+            if ($this->isOnSharedOpenInvoice($charge)) {
+                $this->releaseInvoice(
+                    $charge->invoice_id,
+                    $admin,
+                    "Invoice voided because {$charge->periodLabel()} was recorded as paid outside the portal by {$actor_name}. The other months are billed again on their own dates.",
+                );
+                $charge->refresh();
+            }
 
             $invoice    = $this->resolvePeriodInvoice($subscription, $charge, $admin);
-            $actor_name = $admin ? ($admin->full_name ?: $admin->email) : 'System';
             $reference  = $this->nullIfBlank($reference);
             $period     = $charge->periodLabel();
 
@@ -818,11 +874,16 @@ class SeoSubscriptionBillingService
     // ── Payment links ───────────────────────────────────────────────────────
 
     /**
-     * Emails the client the current period's invoice with a secure payment
-     * link (or only creates the link, for the admin to share another way).
-     * Nothing is charged: the client pays with any card, no login needed,
-     * and the period is marked paid as soon as the invoice is paid. Sending
-     * it again for the same period is a reminder, the same invoice is used.
+     * Emails the client an invoice with a secure payment link (or only
+     * creates the link, for the admin to share another way). Nothing is
+     * charged: the client pays with any card, no login needed, and every
+     * period on the invoice is marked paid as soon as it is paid.
+     *
+     * $months bills that many upcoming months, starting with the current
+     * period, on one invoice so the client can pay ahead. Sending the same
+     * months again is a reminder and reuses the invoice; a different number
+     * of months voids the open invoice and issues a new one, so the client
+     * only ever has one invoice to pay for those months.
      *
      * Returns ['success' => bool, 'message' => string, 'status_code' => int,
      *          'charge' => ?SeoSubscriptionCharge, 'payment_url' => ?string]
@@ -831,8 +892,10 @@ class SeoSubscriptionBillingService
         SeoPackageSubscription $subscription,
         ?User $admin = null,
         bool $send_email = true,
+        int $months = 1,
     ): array {
-        $lock = Cache::lock("seo-subscription-billing:{$subscription->id}", 120);
+        $months = max(1, min(self::MAX_PAYMENT_LINK_MONTHS, $months));
+        $lock   = Cache::lock("seo-subscription-billing:{$subscription->id}", 120);
 
         if (! $lock->get()) {
             return $this->result(false, 'A charge for this subscription is already in progress.', 409);
@@ -855,34 +918,53 @@ class SeoSubscriptionBillingService
                 return $this->result(false, 'This subscription ends before the next billing period, so there is nothing left to bill.', 422);
             }
 
-            $paid_this_month = $this->findPaidChargeForMonth($subscription, $period_start);
+            $period_starts = [];
+            $date          = $period_start->copy();
 
-            if ($paid_this_month) {
-                return $this->result(false, "{$paid_this_month->periodLabel()} is already paid, so there is nothing to send.", 409, $paid_this_month);
+            for ($i = 0; $i < $months; $i++) {
+                if ($subscription->ends_at && $date->gt($subscription->ends_at)) {
+                    break;
+                }
+
+                if ($paid = $this->findPaidChargeForMonth($subscription, $date)) {
+                    return $this->result(
+                        false,
+                        $i === 0
+                            ? "{$paid->periodLabel()} is already paid, so there is nothing to send."
+                            : "{$paid->periodLabel()} is already paid. Choose fewer months to bill ahead.",
+                        409,
+                        $paid,
+                    );
+                }
+
+                $period_starts[] = $date->copy();
+                $date            = SeoPackageSubscription::advanceByOneMonth($date, $subscription->anchorDay());
             }
 
-            $charge = $subscription->charges()
-                ->whereDate('period_start', $period_start->toDateString())
-                ->first()
-                ?? SeoSubscriptionCharge::create([
-                    'seo_package_subscription_id' => $subscription->id,
-                    'user_id'                     => $subscription->user_id,
-                    'period_start'                => $period_start->toDateString(),
-                    'period_end'                  => $subscription->periodEndFor($period_start)->toDateString(),
-                    'amount'                      => $subscription->monthly_price,
-                    'status'                      => SeoSubscriptionCharge::STATUS_PENDING,
-                    'trigger'                     => SeoSubscriptionCharge::TRIGGER_MANUAL,
-                ]);
+            if (count($period_starts) < $months) {
+                $available = count($period_starts);
 
-            $invoice = $this->resolvePeriodInvoice($subscription, $charge, $admin);
+                return $this->result(
+                    false,
+                    "This subscription ends on {$subscription->ends_at->format('M j, Y')}, so only {$available} month" . ($available === 1 ? '' : 's') . ' can be billed ahead.',
+                    422,
+                );
+            }
+
+            $charges = collect($period_starts)
+                ->map(fn (Carbon $start) => $this->periodCharge($subscription, $start, SeoSubscriptionCharge::TRIGGER_MANUAL))
+                ->values();
+
+            $invoice = $this->resolveLinkInvoice($subscription, $charges, $admin);
 
             if ($invoice->status === 'paid') {
-                $this->markChargePaidExternally($subscription, $charge, $invoice);
+                $this->invoiceOpenCharges($invoice)
+                    ->each(fn (SeoSubscriptionCharge $charge) => $this->markChargePaidExternally($subscription, $charge, $invoice));
 
-                return $this->result(false, "The {$charge->periodLabel()} invoice is already paid, so there is nothing to send.", 409, $charge->refresh());
+                return $this->result(false, "The {$this->periodsLabel($charges)} invoice is already paid, so there is nothing to send.", 409, $charges->first()->refresh());
             }
 
-            return $this->deliverPaymentLink($subscription, $charge, $invoice, SeoSubscriptionCharge::TRIGGER_MANUAL, $admin, $send_email);
+            return $this->deliverInvoiceLink($subscription, $charges->each->refresh(), $invoice, SeoSubscriptionCharge::TRIGGER_MANUAL, $admin, $send_email);
         } finally {
             $lock->release();
         }
@@ -939,11 +1021,16 @@ class SeoSubscriptionBillingService
             return null;
         }
 
+        // A payment link that bills several months ahead covers them all.
+        $covered = SeoSubscriptionCharge::where('invoice_id', $invoice->id)->orderBy('period_start')->get();
+        $months  = max(1, $covered->count());
+
         return [
             'url'            => $this->paymentLinkFor($invoice),
             'charge_id'      => $charge->id,
-            'period_label'   => $charge->periodLabel(),
-            'amount'         => (float) $charge->amount,
+            'period_label'   => $months > 1 ? $this->periodsLabel($covered) : $charge->periodLabel(),
+            'amount'         => $months > 1 ? (float) $invoice->total_amount : (float) $charge->amount,
+            'months'         => $months,
             'invoice_id'     => $invoice->id,
             'invoice_number' => $invoice->invoice_number,
             'sent_at'        => $charge->payment_link_sent_at?->toIso8601String(),
@@ -959,9 +1046,7 @@ class SeoSubscriptionBillingService
      */
     public function handleInvoicePaid(Invoice $invoice): void
     {
-        $charge = SeoSubscriptionCharge::where('invoice_id', $invoice->id)
-            ->whereIn('status', SeoSubscriptionCharge::OPEN_STATUSES)
-            ->first();
+        $charge = $this->invoiceOpenCharges($invoice)->first();
 
         if (! $charge) {
             return;
@@ -983,12 +1068,16 @@ class SeoSubscriptionBillingService
                 return;
             }
 
-            $was_payment_link = $charge->payment_link_sent_at !== null;
+            // Oldest first, so the schedule moves forward one month at a time.
+            $charges          = $this->invoiceOpenCharges($invoice);
+            $was_payment_link = $charges->contains(fn (SeoSubscriptionCharge $open) => $open->payment_link_sent_at !== null);
 
-            $this->markChargePaidExternally($subscription, $charge->refresh(), $invoice);
+            foreach ($charges as $open_charge) {
+                $this->markChargePaidExternally($subscription, $open_charge, $invoice);
+            }
 
-            if ($was_payment_link) {
-                $this->notifyAdminsOfPaymentLinkPaid($subscription, $charge);
+            if ($was_payment_link && $charges->isNotEmpty()) {
+                $this->notifyAdminsOfPaymentLinkPaid($subscription, $charges, $invoice);
             }
         } finally {
             $lock->release();
@@ -1013,9 +1102,7 @@ class SeoSubscriptionBillingService
 
     /**
      * Makes the period's invoice payable by link, emails it to the client
-     * when asked, and records it on the period. A period that is still
-     * pending becomes "awaiting payment"; a declined one keeps its status so
-     * the decline stays visible, the link is an extra way to pay.
+     * when asked, and records it on the period. Used by automatic renewals.
      */
     private function deliverPaymentLink(
         SeoPackageSubscription $subscription,
@@ -1025,37 +1112,68 @@ class SeoSubscriptionBillingService
         ?User $admin,
         bool $send_email,
     ): array {
+        return $this->deliverInvoiceLink($subscription, collect([$charge]), $invoice, $trigger, $admin, $send_email);
+    }
+
+    /**
+     * Makes the invoice payable by link, emails it to the client when asked,
+     * and records it on every period it covers. A period that is still
+     * pending becomes "awaiting payment"; a declined one keeps its status so
+     * the decline stays visible, the link is an extra way to pay.
+     *
+     * Payment link emails ignore client_emails_enabled: they are how the
+     * client pays, so they are always sent when send_email is true.
+     */
+    private function deliverInvoiceLink(
+        SeoPackageSubscription $subscription,
+        Collection $charges,
+        Invoice $invoice,
+        string $trigger,
+        ?User $admin,
+        bool $send_email,
+    ): array {
+        $charges     = $charges->sortBy(fn (SeoSubscriptionCharge $charge) => $charge->period_start->timestamp)->values();
         $payment_url = $this->paymentLinkFor($invoice, true);
-        $is_reminder = (int) $charge->payment_link_sent_count > 0;
-        $period      = $charge->periodLabel();
+        $is_reminder = $charges->contains(fn (SeoSubscriptionCharge $charge) => (int) $charge->payment_link_sent_count > 0);
+        $months      = $charges->count();
+        $period      = $this->periodsLabel($charges);
 
-        $updates = [
-            'trigger'       => $charge->attempt_count > 0 ? $charge->trigger : $trigger,
-            'charged_by_id' => $admin?->id ?? $charge->charged_by_id,
-        ];
+        foreach ($charges as $charge) {
+            $updates = [
+                'trigger'       => $charge->attempt_count > 0 ? $charge->trigger : $trigger,
+                'charged_by_id' => $admin?->id ?? $charge->charged_by_id,
+            ];
 
-        if (in_array($charge->status, [SeoSubscriptionCharge::STATUS_PENDING, SeoSubscriptionCharge::STATUS_AWAITING_PAYMENT], true)) {
-            $updates['status'] = SeoSubscriptionCharge::STATUS_AWAITING_PAYMENT;
+            if (in_array($charge->status, [SeoSubscriptionCharge::STATUS_PENDING, SeoSubscriptionCharge::STATUS_AWAITING_PAYMENT], true)) {
+                $updates['status'] = SeoSubscriptionCharge::STATUS_AWAITING_PAYMENT;
+            }
+
+            // Paying ahead by link replaces the card retries of a declined
+            // month, so the card is never charged for a month on this invoice.
+            if ($months > 1) {
+                $updates['next_retry_at'] = null;
+            }
+
+            if ($send_email) {
+                $updates['payment_link_sent_at']    = now();
+                $updates['payment_link_sent_count'] = (int) $charge->payment_link_sent_count + 1;
+            }
+
+            $charge->fill($updates)->save();
         }
 
         if ($send_email) {
-            $updates['payment_link_sent_at']    = now();
-            $updates['payment_link_sent_count'] = (int) $charge->payment_link_sent_count + 1;
-        }
-
-        $charge->fill($updates)->save();
-
-        if ($send_email) {
-            $this->sendPaymentLinkEmail($subscription, $charge, $invoice, $payment_url, $is_reminder);
+            $this->sendPaymentLinkEmail($subscription, $charges, $invoice, $payment_url, $is_reminder);
 
             $actor_name = $admin ? ($admin->full_name ?: $admin->email) : 'System';
+            $what       = $months > 1 ? "{$months} months ({$period})" : $period;
 
             InvoiceHistory::create([
                 'invoice_id'     => $invoice->id,
                 'event'          => $is_reminder ? 'payment link resent' : 'payment link sent',
                 'description'    => ($trigger === SeoSubscriptionCharge::TRIGGER_AUTOMATIC
                     ? "SEO subscription renewal for {$period}: invoice payment link emailed to the client."
-                    : "Invoice payment link for {$period} emailed to the client by {$actor_name}.")
+                    : "Invoice payment link for {$what} emailed to the client by {$actor_name}.")
                     . ($is_reminder ? ' Sent as a reminder.' : ''),
                 'actor_id'       => $admin?->id,
                 'actor_name'     => $actor_name,
@@ -1065,18 +1183,19 @@ class SeoSubscriptionBillingService
         }
 
         if ($trigger === SeoSubscriptionCharge::TRIGGER_AUTOMATIC) {
-            $this->notifyAdminsOfPaymentLinkSent($subscription, $charge);
+            $this->notifyAdminsOfPaymentLinkSent($subscription, $charges->first());
         }
 
         $client_email = $subscription->user?->email ?? 'the client';
+        $what         = $months > 1 ? "{$months} months ({$period})" : $period;
         $message      = $send_email
             ? ($is_reminder
-                ? "Payment link for {$period} sent again to {$client_email}."
-                : "Payment link for {$period} sent to {$client_email}.")
-            : "Payment link for {$period} is ready to share. No email was sent.";
+                ? "Payment link for {$what} sent again to {$client_email}."
+                : "Payment link for {$what} sent to {$client_email}.")
+            : "Payment link for {$what} is ready to share. No email was sent.";
 
         return [
-            ...$this->result(true, $message, 200, $charge->refresh()),
+            ...$this->result(true, $message, 200, $charges->first()->refresh()),
             'payment_url'       => $payment_url,
             'payment_link_sent' => $send_email,
         ];
@@ -1084,11 +1203,15 @@ class SeoSubscriptionBillingService
 
     private function sendPaymentLinkEmail(
         SeoPackageSubscription $subscription,
-        SeoSubscriptionCharge $charge,
+        Collection $charges,
         Invoice $invoice,
         ?string $payment_url,
         bool $is_reminder,
     ): void {
+        $first  = $charges->first();
+        $last   = $charges->last();
+        $months = $charges->count();
+
         try {
             $subscription->loadMissing('user');
             $client = $subscription->user;
@@ -1097,7 +1220,7 @@ class SeoSubscriptionBillingService
                 return;
             }
 
-            $due_date = $invoice->date_due ?? $charge->period_start;
+            $due_date = $invoice->date_due ?? $first->period_start;
 
             SendEmailJob::dispatch(
                 new SeoSubscriptionPaymentLinkEmail(
@@ -1105,20 +1228,23 @@ class SeoSubscriptionBillingService
                     client_email:      $client->email,
                     plan_name:         $subscription->displayPlanName(),
                     amount:            '$' . $this->money((float) $invoice->total_amount),
-                    period_label:      $charge->periodLabel(),
-                    period_range:      $charge->period_start->format('M j, Y') . ' to ' . $charge->period_end->format('M j, Y'),
-                    item_name:         $charge->period_start->format('F') . ' - ' . $subscription->invoiceItemLabel(),
+                    period_label:      $this->periodsLabel($charges),
+                    period_range:      $first->period_start->format('M j, Y') . ' to ' . $last->period_end->format('M j, Y'),
+                    item_name:         $months > 1
+                        ? "{$months} months - {$subscription->invoiceItemLabel()}"
+                        : $first->period_start->format('F') . ' - ' . $subscription->invoiceItemLabel(),
                     invoice_number:    (string) $invoice->invoice_number,
                     issued_date:       ($invoice->date_issued ?? now())->format('M j, Y'),
                     due_date:          Carbon::parse($due_date)->format('M j, Y'),
                     payment_url:       $payment_url,
                     support_url:       FrontendUrl::to('/support'),
                     is_reminder:       $is_reminder,
+                    months:            $months,
                 ),
                 $client->email,
             );
         } catch (\Throwable $e) {
-            logger()->warning("Failed to queue the SEO subscription payment link email for charge {$charge->id}", [
+            logger()->warning("Failed to queue the SEO subscription payment link email for charge {$first?->id}", [
                 'error' => $e->getMessage(),
             ]);
         }
@@ -1134,13 +1260,17 @@ class SeoSubscriptionBillingService
         );
     }
 
-    private function notifyAdminsOfPaymentLinkPaid(SeoPackageSubscription $subscription, SeoSubscriptionCharge $charge): void
+    private function notifyAdminsOfPaymentLinkPaid(SeoPackageSubscription $subscription, Collection $charges, Invoice $invoice): void
     {
         $client_name = $subscription->user?->full_name ?: ($subscription->user?->email ?? 'A client');
+        $months      = $charges->count();
+        $what        = $months > 1
+            ? "{$months} months ({$this->periodsLabel($charges)}) of the SEO subscription"
+            : "the {$this->periodsLabel($charges)} SEO subscription invoice";
 
         $this->notifyAdminsInApp(
             $subscription,
-            "{$client_name} paid the {$charge->periodLabel()} SEO subscription invoice (\${$this->money($charge->amount)}) with the payment link.",
+            "{$client_name} paid {$what} (\${$this->money((float) $invoice->total_amount)}) with the payment link.",
         );
     }
 
@@ -1311,7 +1441,16 @@ class SeoSubscriptionBillingService
             return false;
         }
 
-        $this->markChargePaidExternally($subscription, $charge, $invoice);
+        // Every month on the invoice is paid, oldest first.
+        $charges = $this->invoiceOpenCharges($invoice);
+
+        if ($charges->isEmpty()) {
+            $charges = collect([$charge]);
+        }
+
+        foreach ($charges as $open_charge) {
+            $this->markChargePaidExternally($subscription, $open_charge, $invoice);
+        }
 
         return true;
     }
@@ -1374,13 +1513,78 @@ class SeoSubscriptionBillingService
             return $existing;
         }
 
-        $client      = $subscription->user()->with(['billingAddress', 'organization'])->first();
-        $amount      = round((float) $charge->amount, 2);
-        $item_name   = $charge->period_start->format('F') . ' - ' . $subscription->invoiceItemLabel();
-        $description = $subscription->invoice_item_description
-            ?: "{$subscription->displayPlanName()}, service period {$charge->period_start->format('M j, Y')} to {$charge->period_end->format('M j, Y')}.";
+        return $this->createPeriodsInvoice($subscription, collect([$charge]), $admin);
+    }
 
-        $invoice = $this->invoice_number_generator->transact(function () use ($client, $subscription, $charge, $amount, $item_name, $description, $admin) {
+    /**
+     * The invoice a payment link collects for these periods. When the
+     * periods already share one payable invoice that covers exactly them,
+     * it is reused (the email is a reminder). Otherwise their open invoices
+     * are voided and one new invoice is issued for all of them.
+     */
+    private function resolveLinkInvoice(SeoPackageSubscription $subscription, Collection $charges, ?User $admin): Invoice
+    {
+        $invoice_ids = $charges->pluck('invoice_id')->filter()->unique()->values();
+
+        if ($invoice_ids->count() === 1 && $charges->every(fn (SeoSubscriptionCharge $charge) => $charge->invoice_id)) {
+            $existing = Invoice::find($invoice_ids->first());
+
+            $covered_ids = $existing
+                ? SeoSubscriptionCharge::where('invoice_id', $existing->id)->pluck('id')->sort()->values()->all()
+                : [];
+
+            if ($existing
+                && in_array($existing->status, ['unpaid', 'overdue', 'paid'], true)
+                && $covered_ids === $charges->pluck('id')->sort()->values()->all()) {
+                return $existing;
+            }
+        }
+
+        $months = $charges->count();
+        $reason = $months > 1
+            ? "Invoice voided and replaced by one invoice for {$months} months ({$this->periodsLabel($charges)}), sent with a payment link."
+            : "Invoice voided and replaced by a new invoice for {$this->periodsLabel($charges)}, sent with a payment link.";
+
+        foreach ($invoice_ids as $invoice_id) {
+            $this->releaseInvoice($invoice_id, $admin, $reason);
+        }
+
+        return $this->createPeriodsInvoice($subscription, $charges->each->refresh(), $admin);
+    }
+
+    /**
+     * Issues one invoice for the given periods, one line per month, and
+     * links every period to it.
+     */
+    private function createPeriodsInvoice(SeoPackageSubscription $subscription, Collection $charges, ?User $admin): Invoice
+    {
+        $charges      = $charges->sortBy(fn (SeoSubscriptionCharge $charge) => $charge->period_start->timestamp)->values();
+        $first        = $charges->first();
+        $months       = $charges->count();
+        $client       = $subscription->user()->with(['billingAddress', 'organization'])->first();
+        $amount       = round((float) $charges->sum(fn (SeoSubscriptionCharge $charge) => (float) $charge->amount), 2);
+        $period_label = $this->periodsLabel($charges);
+        $plan_name    = $subscription->displayPlanName();
+
+        $line_items = $charges->map(fn (SeoSubscriptionCharge $charge) => [
+            'item_name'        => $charge->period_start->format('F') . ' - ' . $subscription->invoiceItemLabel(),
+            'description'      => $subscription->invoice_item_description
+                ?: "{$plan_name}, service period {$charge->period_start->format('M j, Y')} to {$charge->period_end->format('M j, Y')}.",
+            'price'            => round((float) $charge->amount, 2),
+            'quantity'         => 1,
+            'discount_percent' => 0,
+            'item_total'       => round((float) $charge->amount, 2),
+        ])->all();
+
+        $notes = $months > 1
+            ? "Payment in advance for {$months} months of your {$plan_name} subscription ({$period_label})."
+            : "Monthly payment for your {$plan_name} subscription ({$period_label}).";
+
+        $history = $months > 1
+            ? "Invoice generated for {$months} months of the SEO subscription paid in advance ({$period_label})."
+            : "Invoice generated for the SEO subscription period {$period_label}.";
+
+        $invoice = $this->invoice_number_generator->transact(function () use ($client, $first, $amount, $line_items, $notes, $history, $admin) {
             $invoice = Invoice::create([
                 'unique_id'       => strtoupper(bin2hex(random_bytes(4))),
                 'invoice_number'  => $this->invoice_number_generator->next(),
@@ -1393,20 +1597,15 @@ class SeoSubscriptionBillingService
                 'discount_type'   => null,
                 'total_amount'    => $amount,
                 'credit_amount'   => 0.0,
-                'notes'           => "Monthly payment for your {$subscription->displayPlanName()} subscription ({$charge->periodLabel()}).",
+                'notes'           => $notes,
                 'date_issued'     => now(),
-                'date_due'        => $charge->period_start->copy()->endOfDay(),
+                'date_due'        => $first->period_start->copy()->endOfDay(),
                 'date_paid'       => null,
             ]);
 
-            $invoice->lineItems()->create([
-                'item_name'        => $item_name,
-                'description'      => $description,
-                'price'            => $amount,
-                'quantity'         => 1,
-                'discount_percent' => 0,
-                'item_total'       => $amount,
-            ]);
+            foreach ($line_items as $line_item) {
+                $invoice->lineItems()->create($line_item);
+            }
 
             $billing = $client->billingAddress;
 
@@ -1424,7 +1623,7 @@ class SeoSubscriptionBillingService
             InvoiceHistory::create([
                 'invoice_id'     => $invoice->id,
                 'event'          => 'invoice created',
-                'description'    => "Invoice generated for the SEO subscription period {$charge->periodLabel()}.",
+                'description'    => $history,
                 'actor_id'       => $admin?->id,
                 'actor_name'     => $actor_name,
                 'actor_initials' => $this->buildInitials($actor_name),
@@ -1434,9 +1633,122 @@ class SeoSubscriptionBillingService
             return $invoice;
         });
 
-        $charge->update(['invoice_id' => $invoice->id]);
+        SeoSubscriptionCharge::whereIn('id', $charges->pluck('id'))->update(['invoice_id' => $invoice->id]);
+        $charges->each(fn (SeoSubscriptionCharge $charge) => $charge->setAttribute('invoice_id', $invoice->id));
 
         return $invoice;
+    }
+
+    /**
+     * The charge row of the period starting on $period_start, created when
+     * the period was never billed. One row per period (unique index).
+     */
+    private function periodCharge(SeoPackageSubscription $subscription, Carbon $period_start, string $trigger): SeoSubscriptionCharge
+    {
+        return $subscription->charges()
+            ->whereDate('period_start', $period_start->toDateString())
+            ->first()
+            ?? SeoSubscriptionCharge::create([
+                'seo_package_subscription_id' => $subscription->id,
+                'user_id'                     => $subscription->user_id,
+                'period_start'                => $period_start->toDateString(),
+                'period_end'                  => $subscription->periodEndFor($period_start)->toDateString(),
+                'amount'                      => $subscription->monthly_price,
+                'status'                      => SeoSubscriptionCharge::STATUS_PENDING,
+                'trigger'                     => $trigger,
+            ]);
+    }
+
+    /**
+     * Open periods billed on this invoice, oldest first.
+     */
+    private function invoiceOpenCharges(Invoice $invoice): Collection
+    {
+        return SeoSubscriptionCharge::where('invoice_id', $invoice->id)
+            ->whereIn('status', SeoSubscriptionCharge::OPEN_STATUSES)
+            ->orderBy('period_start')
+            ->get();
+    }
+
+    /**
+     * True when the period is on a payable invoice shared with other months
+     * (a payment link that bills several months ahead).
+     */
+    private function isOnSharedOpenInvoice(SeoSubscriptionCharge $charge): bool
+    {
+        if (! $charge->invoice_id) {
+            return false;
+        }
+
+        $invoice = Invoice::find($charge->invoice_id);
+
+        return $invoice
+            && in_array($invoice->status, ['unpaid', 'overdue'], true)
+            && SeoSubscriptionCharge::where('invoice_id', $invoice->id)->count() > 1;
+    }
+
+    /**
+     * Voids an unpaid invoice and frees its open periods, so they can be
+     * billed again on a new invoice. A paid invoice is never touched.
+     */
+    private function releaseInvoice(int|string $invoice_id, ?User $admin, string $reason): void
+    {
+        $invoice = Invoice::find($invoice_id);
+
+        if ($invoice && ! in_array($invoice->status, ['unpaid', 'overdue', 'void'], true)) {
+            return;
+        }
+
+        DB::transaction(function () use ($invoice, $invoice_id, $admin, $reason) {
+            if ($invoice && $invoice->status !== 'void') {
+                // The old pay link stops working right away.
+                $invoice->forceFill(['status' => 'void', 'sharing_enabled' => false])->save();
+
+                $actor_name = $admin ? ($admin->full_name ?: $admin->email) : 'System';
+
+                InvoiceHistory::create([
+                    'invoice_id'     => $invoice->id,
+                    'event'          => 'invoice voided',
+                    'description'    => $reason,
+                    'actor_id'       => $admin?->id,
+                    'actor_name'     => $actor_name,
+                    'actor_initials' => $this->buildInitials($actor_name),
+                    'actor_type'     => $admin ? 'admin' : 'system',
+                ]);
+            }
+
+            SeoSubscriptionCharge::where('invoice_id', $invoice_id)
+                ->whereIn('status', SeoSubscriptionCharge::OPEN_STATUSES)
+                ->get()
+                ->each(fn (SeoSubscriptionCharge $charge) => $charge->fill([
+                    'invoice_id'              => null,
+                    'status'                  => $charge->isAwaitingPayment() ? SeoSubscriptionCharge::STATUS_PENDING : $charge->status,
+                    'payment_link_sent_at'    => null,
+                    'payment_link_sent_count' => 0,
+                ])->save());
+        });
+    }
+
+    /**
+     * "December 2026", or "January to March 2027" for several months.
+     */
+    private function periodsLabel(Collection $charges): string
+    {
+        $starts = $charges->pluck('period_start')->filter()->sortBy(fn ($date) => $date->timestamp)->values();
+        $first  = $starts->first();
+        $last   = $starts->last();
+
+        if (! $first) {
+            return '';
+        }
+
+        if ($first->isSameMonth($last)) {
+            return $first->format('F Y');
+        }
+
+        return $first->year === $last->year
+            ? $first->format('F') . ' to ' . $last->format('F Y')
+            : $first->format('F Y') . ' to ' . $last->format('F Y');
     }
 
     private function sendClientEmail(

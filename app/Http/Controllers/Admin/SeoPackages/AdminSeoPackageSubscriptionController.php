@@ -330,9 +330,10 @@ class AdminSeoPackageSubscriptionController extends Controller
     /**
      * POST /api/admin/seo-packages/subscriptions/{id}/payment-link
      *
-     * Emails the client the current period's invoice with a secure payment
-     * link (send_email true, the default), or only creates the link so the
-     * admin can copy it. Nothing is charged. Sending again is a reminder.
+     * Emails the client an invoice with a secure payment link (send_email
+     * true, the default), or only creates the link so the admin can copy it.
+     * Nothing is charged. months (1 to 3) bills that many upcoming months on
+     * one invoice so the client can pay ahead. Sending again is a reminder.
      */
     public function paymentLink(SendSeoSubscriptionPaymentLinkRequest $request, int $id): JsonResponse
     {
@@ -346,6 +347,7 @@ class AdminSeoPackageSubscriptionController extends Controller
             $subscription,
             Auth::user(),
             $request->has('send_email') ? $request->boolean('send_email') : true,
+            (int) $request->input('months', 1),
         );
 
         if (! $result['success']) {
@@ -425,6 +427,9 @@ class AdminSeoPackageSubscriptionController extends Controller
                 'failed_count'     => $charges->where('status', SeoSubscriptionCharge::STATUS_FAILED)->count(),
                 'upcoming'         => $this->billing_service->upcomingSchedule($subscription),
                 'card_on_file'     => (bool) $this->billing_service->resolvePaymentProfile($subscription),
+                // Every invoice of this subscription, with the months it covers.
+                'invoices'         => $this->billing_service->subscriptionInvoices($subscription),
+                'max_payment_link_months' => SeoSubscriptionBillingService::MAX_PAYMENT_LINK_MONTHS,
                 // Link to pay the current open period, for the admin to copy.
                 'payment_link'     => $this->billing_service->currentPaymentLink($subscription),
                 // Unpaid invoices the admin can keep open or void when cancelling.

@@ -304,6 +304,7 @@ Route::middleware(['auth:api', 'active'])->group(function () {
                 Route::post('/',          [AdminSeoPackageSubscriptionController::class, 'store']);
                 Route::patch('{id}',      [AdminSeoPackageSubscriptionController::class, 'update'])->whereNumber('id');
                 Route::post('{id}/charge', [AdminSeoPackageSubscriptionController::class, 'charge'])->whereNumber('id');
+                Route::post('{id}/payment-link', [AdminSeoPackageSubscriptionController::class, 'paymentLink'])->whereNumber('id');
             });
 
             Route::put('comparison', [AdminSeoPackageComparisonController::class, 'update']);

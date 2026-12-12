@@ -13,8 +13,22 @@ class SeoSubscriptionCharge extends Model
     public const STATUS_PENDING   = 'pending';
     public const STATUS_SUCCEEDED = 'succeeded';
     public const STATUS_FAILED    = 'failed';
+    /** The invoice payment link was sent, the client has not paid yet. */
+    public const STATUS_AWAITING_PAYMENT = 'awaiting_payment';
 
-    public const STATUSES = [self::STATUS_PENDING, self::STATUS_SUCCEEDED, self::STATUS_FAILED];
+    public const STATUSES = [
+        self::STATUS_PENDING,
+        self::STATUS_SUCCEEDED,
+        self::STATUS_FAILED,
+        self::STATUS_AWAITING_PAYMENT,
+    ];
+
+    /** Periods that are still owed. */
+    public const OPEN_STATUSES = [
+        self::STATUS_PENDING,
+        self::STATUS_FAILED,
+        self::STATUS_AWAITING_PAYMENT,
+    ];
 
     public const TRIGGER_AUTOMATIC = 'automatic';
     public const TRIGGER_MANUAL    = 'manual';
@@ -39,6 +53,8 @@ class SeoSubscriptionCharge extends Model
         'failure_message',
         'charged_by_id',
         'paid_at',
+        'payment_link_sent_at',
+        'payment_link_sent_count',
     ];
 
     protected function casts(): array
@@ -51,6 +67,8 @@ class SeoSubscriptionCharge extends Model
             'last_attempt_at' => 'datetime',
             'next_retry_at'   => 'datetime',
             'paid_at'         => 'datetime',
+            'payment_link_sent_at'    => 'datetime',
+            'payment_link_sent_count' => 'integer',
         ];
     }
 
@@ -77,6 +95,11 @@ class SeoSubscriptionCharge extends Model
     public function isSucceeded(): bool
     {
         return $this->status === self::STATUS_SUCCEEDED;
+    }
+
+    public function isAwaitingPayment(): bool
+    {
+        return $this->status === self::STATUS_AWAITING_PAYMENT;
     }
 
     /**

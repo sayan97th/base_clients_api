@@ -46,6 +46,8 @@ class UpdateAdminSeoPackageSubscriptionRequest extends FormRequest
             'invoice_item_label'       => ['sometimes', 'nullable', 'string', 'max:120'],
             'invoice_item_description' => ['sometimes', 'nullable', 'string', 'max:1000'],
             'auto_renew'               => ['sometimes', 'boolean'],
+            'renewal_method'           => ['sometimes', Rule::in(SeoPackageSubscription::RENEWAL_METHODS)],
+            'client_emails_enabled'    => ['sometimes', 'boolean'],
             'payment_profile_id'       => [
                 'sometimes',
                 'nullable',
@@ -71,10 +73,19 @@ class UpdateAdminSeoPackageSubscriptionRequest extends FormRequest
                     return;
                 }
 
-                if ($this->boolean('auto_renew') && ! PaymentProfile::where('user_id', $subscription->user_id)->exists()) {
+                // Only card renewals need a card on file: payment link renewals
+                // email the invoice instead. Checked when either setting changes.
+                $auto_renew     = $this->has('auto_renew') ? $this->boolean('auto_renew') : (bool) $subscription->auto_renew;
+                $renewal_method = $this->input('renewal_method', $subscription->renewalMethod());
+                $is_changing    = $this->has('auto_renew') || $this->has('renewal_method');
+
+                if ($is_changing
+                    && $auto_renew
+                    && $renewal_method === SeoPackageSubscription::RENEWAL_METHOD_CARD
+                    && ! PaymentProfile::where('user_id', $subscription->user_id)->exists()) {
                     $validator->errors()->add(
-                        'auto_renew',
-                        'This client has no card on file. Ask them to add a card in Billing before turning on auto renew.'
+                        $this->has('auto_renew') ? 'auto_renew' : 'renewal_method',
+                        'This client has no card on file. Ask them to add a card in Billing, or send an invoice payment link each month instead.'
                     );
                 }
 

@@ -14,10 +14,14 @@ use Illuminate\Support\Collection;
  *
  * States, from best to worst:
  *   - healthy:           paid up, nothing to do.
- *   - no_payment_method: paid up, but auto renew is on and the client has no
- *                        valid card, so the next renewal is going to fail.
+ *   - no_payment_method: paid up, but auto renew is on, renewals are charged
+ *                        to a card only, and the client has no valid card,
+ *                        so the next renewal is going to fail. Renewals that
+ *                        fall back to a payment link are not affected.
  *   - retrying:          the renewal was declined, an automatic retry is
  *                        scheduled.
+ *   - awaiting_payment:  the invoice payment link was sent for the current
+ *                        period and the client has not paid it yet.
  *   - payment_pending:   still active, but one or more billing dates have
  *                        passed without a payment (manual billing that was
  *                        never charged, or a period that was never attempted).
@@ -34,6 +38,7 @@ class SeoSubscriptionPaymentHealthService
     public const STATE_HEALTHY           = 'healthy';
     public const STATE_NO_PAYMENT_METHOD = 'no_payment_method';
     public const STATE_RETRYING          = 'retrying';
+    public const STATE_AWAITING_PAYMENT  = 'awaiting_payment';
     public const STATE_PAYMENT_PENDING   = 'payment_pending';
     public const STATE_PAYMENT_FAILED    = 'payment_failed';
     public const STATE_INACTIVE          = 'inactive';
@@ -124,6 +129,7 @@ class SeoSubscriptionPaymentHealthService
             'card_issue'           => $card_issue,
             'failure'              => null,
             'open_invoice'         => null,
+            'payment_link'         => null,
         ];
 
         if (! $subscription->isActive()) {
@@ -177,16 +183,24 @@ class SeoSubscriptionPaymentHealthService
         $health['suggest_cancellation'] = $overdue_periods >= self::CANCELLATION_SUGGESTION_PERIODS;
         $health['failure']              = $failed_charge ? $this->describeFailure($failed_charge) : null;
         $health['open_invoice']         = $this->openInvoiceOf($failed_charge ?? $current_charge);
+        $health['payment_link']         = $this->paymentLinkOf($current_charge);
+
+        $is_awaiting_link = $current_charge && $current_charge->isAwaitingPayment();
 
         if ($failed_charge && $subscription->isPastDue()) {
             $health['state']    = $failed_charge->next_retry_at ? self::STATE_RETRYING : self::STATE_PAYMENT_FAILED;
             $health['severity'] = $failed_charge->next_retry_at && ! $health['suggest_cancellation']
                 ? self::SEVERITY_WARNING
                 : self::SEVERITY_CRITICAL;
+        } elseif ($is_awaiting_link) {
+            $health['state']    = self::STATE_AWAITING_PAYMENT;
+            $health['severity'] = $health['suggest_cancellation']
+                ? self::SEVERITY_CRITICAL
+                : ($overdue_periods > 0 ? self::SEVERITY_WARNING : self::SEVERITY_OK);
         } elseif ($overdue_periods > 0) {
             $health['state']    = self::STATE_PAYMENT_PENDING;
             $health['severity'] = $health['suggest_cancellation'] ? self::SEVERITY_CRITICAL : self::SEVERITY_WARNING;
-        } elseif ($subscription->auto_renew && ! $card_status['usable']) {
+        } elseif ($subscription->auto_renew && $subscription->requiresCardOnFile() && ! $card_status['usable']) {
             $health['state']    = self::STATE_NO_PAYMENT_METHOD;
             $health['severity'] = self::SEVERITY_WARNING;
         }
@@ -298,6 +312,18 @@ class SeoSubscriptionPaymentHealthService
             'next_retry_at'   => $charge->next_retry_at?->toIso8601String(),
             'is_retryable'    => ! in_array($charge->failure_code, SeoSubscriptionBillingService::NON_RETRYABLE_ERROR_CODES, true),
             'card_label'      => $charge->card_label,
+        ];
+    }
+
+    private function paymentLinkOf(?SeoSubscriptionCharge $charge): ?array
+    {
+        if (! $charge || ! $charge->payment_link_sent_at) {
+            return null;
+        }
+
+        return [
+            'sent_at'    => $charge->payment_link_sent_at->toIso8601String(),
+            'sent_count' => (int) $charge->payment_link_sent_count,
         ];
     }
 

@@ -7,6 +7,7 @@ use App\Jobs\SendAdminSeoSubscriptionPaymentMethodAlertJob;
 use App\Jobs\SendEmailJob;
 use App\Mail\AdminSeoSubscriptionBillingNotification;
 use App\Mail\SeoSubscriptionBillingEmail;
+use App\Mail\SeoSubscriptionPaymentLinkEmail;
 use App\Models\Invoice;
 use App\Models\InvoiceHistory;
 use App\Models\PaymentProfile;
@@ -20,6 +21,7 @@ use App\Support\FrontendUrl;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 /**
  * Recurring billing for admin managed SEO subscriptions.
@@ -40,9 +42,19 @@ use Illuminate\Support\Facades\DB;
  *      retry cannot fix (expired card, authentication required, no card on
  *      file) are not retried, so the client's card is not hit pointlessly.
  *
- * The client gets a payment confirmation, a payment failed notice (first
- * and final failure only) and an optional reminder a few days before each
- * renewal. The admin recipients in Email Notification Settings get their own
+ * Payment links: a subscription can be collected by invoice payment link
+ * instead of the card on file (renewal_method). On the billing date the
+ * client is emailed the period invoice with a secure link, pays it with any
+ * card without logging in, and the period is marked paid as soon as the
+ * invoice is paid. "card_or_payment_link" charges the card when there is a
+ * valid one and only sends the link when there is not, or when the card was
+ * declined and no more retries are left.
+ *
+ * When client emails are enabled (client_emails_enabled), the client gets a
+ * payment confirmation, a payment failed notice (first and final failure
+ * only) and an optional reminder a few days before each renewal. With client
+ * emails off, the subscription is quiet: only payment link emails, which are
+ * how the client pays, are ever sent. The admin recipients in Email Notification Settings get their own
  * email for every collected payment and every failed renewal, plus an in-app
  * notification when a renewal fails.
  *
@@ -112,6 +124,8 @@ class SeoSubscriptionBillingService
             'invoice_item_label'       => $this->nullIfBlank($data['invoice_item_label'] ?? null),
             'invoice_item_description' => $this->nullIfBlank($data['invoice_item_description'] ?? null),
             'auto_renew'               => (bool) ($data['auto_renew'] ?? false),
+            'renewal_method'           => $data['renewal_method'] ?? SeoPackageSubscription::RENEWAL_METHOD_CARD,
+            'client_emails_enabled'    => (bool) ($data['client_emails_enabled'] ?? true),
             'payment_profile_id'       => $data['payment_profile_id'] ?? null,
             'billing_anchor_day'       => $next_billing_date->day,
             'next_billing_date'        => $next_billing_date->toDateString(),
@@ -156,7 +170,7 @@ class SeoSubscriptionBillingService
             }
         }
 
-        foreach (['payment_profile_id', 'reminder_days_before', 'ends_at'] as $field) {
+        foreach (['payment_profile_id', 'reminder_days_before', 'ends_at', 'renewal_method'] as $field) {
             if (array_key_exists($field, $data)) {
                 $updates[$field] = $data[$field];
             }
@@ -168,6 +182,10 @@ class SeoSubscriptionBillingService
             $updates['next_billing_date']      = $next_billing_date->toDateString();
             $updates['billing_anchor_day']     = $next_billing_date->day;
             $updates['last_reminder_sent_for'] = null;
+        }
+
+        if (array_key_exists('client_emails_enabled', $data)) {
+            $updates['client_emails_enabled'] = (bool) $data['client_emails_enabled'];
         }
 
         if (array_key_exists('auto_renew', $data)) {
@@ -260,6 +278,8 @@ class SeoSubscriptionBillingService
             ->where('user_id', $user->id)
             ->where('status', 'active')
             ->where('auto_renew', true)
+            // A payment link is sent instead when there is no card.
+            ->where('renewal_method', SeoPackageSubscription::RENEWAL_METHOD_CARD)
             ->get();
 
         foreach ($subscriptions as $subscription) {
@@ -394,6 +414,11 @@ class SeoSubscriptionBillingService
 
             $payment_profile = $payment_profile_override ?? $this->resolvePaymentProfile($subscription);
 
+            // Collected by payment link: always, or when there is no valid card.
+            if ($trigger === SeoSubscriptionCharge::TRIGGER_AUTOMATIC && $this->shouldCollectByPaymentLink($subscription, $payment_profile)) {
+                return $this->deliverPaymentLink($subscription, $charge, $invoice, $trigger, null, true);
+            }
+
             $charge->attempt_count   = $charge->attempt_count + 1;
             $charge->last_attempt_at = now();
             $charge->trigger         = $trigger;
@@ -484,7 +509,7 @@ class SeoSubscriptionBillingService
      */
     public function processDueRenewals(): array
     {
-        $summary = ['attempted' => 0, 'succeeded' => 0, 'failed' => 0, 'skipped' => 0];
+        $summary = ['attempted' => 0, 'succeeded' => 0, 'failed' => 0, 'skipped' => 0, 'links_sent' => 0];
         $today   = BillingCalendar::todayString();
 
         SeoPackageSubscription::query()
@@ -503,6 +528,12 @@ class SeoSubscriptionBillingService
                     ->whereDate('period_start', $subscription->next_billing_date->toDateString())
                     ->first();
 
+                // The payment link was already sent: wait for the client to pay.
+                if ($charge && $charge->isAwaitingPayment()) {
+                    $summary[$this->syncExternalPayment($subscription, $charge) ? 'succeeded' : 'skipped']++;
+                    return;
+                }
+
                 if ($charge && $charge->status === SeoSubscriptionCharge::STATUS_FAILED) {
                     // The invoice may have been paid from the portal since.
                     if ($this->syncExternalPayment($subscription, $charge)) {
@@ -520,6 +551,12 @@ class SeoSubscriptionBillingService
 
                 try {
                     $result = $this->chargeCurrentPeriod($subscription, SeoSubscriptionCharge::TRIGGER_AUTOMATIC);
+
+                    if (! empty($result['payment_link_sent'])) {
+                        $summary['links_sent']++;
+                        return;
+                    }
+
                     // 409: already paid or already being charged, nothing failed.
                     $summary[$result['success'] ? 'succeeded' : ($result['status_code'] === 409 ? 'skipped' : 'failed')]++;
                 } catch (\Throwable $e) {
@@ -547,6 +584,7 @@ class SeoSubscriptionBillingService
             ->where('status', 'active')
             ->where('auto_renew', true)
             ->where('payment_status', SeoPackageSubscription::PAYMENT_STATUS_CURRENT)
+            ->where('client_emails_enabled', true)
             ->whereNotNull('reminder_days_before')
             ->where('reminder_days_before', '>', 0)
             ->whereDate('next_billing_date', '>', $today->toDateString())
@@ -597,7 +635,7 @@ class SeoSubscriptionBillingService
     public function syncExternalPayments(SeoPackageSubscription $subscription): void
     {
         $subscription->charges()
-            ->whereIn('status', [SeoSubscriptionCharge::STATUS_FAILED, SeoSubscriptionCharge::STATUS_PENDING])
+            ->whereIn('status', SeoSubscriptionCharge::OPEN_STATUSES)
             ->whereNotNull('invoice_id')
             ->get()
             ->each(fn (SeoSubscriptionCharge $charge) => $this->syncExternalPayment($subscription, $charge));
@@ -627,8 +665,11 @@ class SeoSubscriptionBillingService
             return [];
         }
 
-        $schedule = [];
-        $date     = $subscription->next_billing_date->copy();
+        $schedule   = [];
+        $date       = $subscription->next_billing_date->copy();
+        $collection = $this->shouldCollectByPaymentLink($subscription, $this->resolvePaymentProfile($subscription))
+            ? 'payment_link'
+            : 'card';
 
         for ($i = 0; $i < $count; $i++) {
             if ($subscription->ends_at && $date->gt($subscription->ends_at)) {
@@ -639,6 +680,7 @@ class SeoSubscriptionBillingService
                 'date'         => $date->toDateString(),
                 'period_label' => $date->format('F Y'),
                 'amount'       => $subscription->monthly_price,
+                'collection'   => $collection,
             ];
 
             $date = SeoPackageSubscription::advanceByOneMonth($date, $subscription->anchorDay());
@@ -773,7 +815,366 @@ class SeoSubscriptionBillingService
         }
     }
 
+    // ── Payment links ───────────────────────────────────────────────────────
+
+    /**
+     * Emails the client the current period's invoice with a secure payment
+     * link (or only creates the link, for the admin to share another way).
+     * Nothing is charged: the client pays with any card, no login needed,
+     * and the period is marked paid as soon as the invoice is paid. Sending
+     * it again for the same period is a reminder, the same invoice is used.
+     *
+     * Returns ['success' => bool, 'message' => string, 'status_code' => int,
+     *          'charge' => ?SeoSubscriptionCharge, 'payment_url' => ?string]
+     */
+    public function sendPaymentLink(
+        SeoPackageSubscription $subscription,
+        ?User $admin = null,
+        bool $send_email = true,
+    ): array {
+        $lock = Cache::lock("seo-subscription-billing:{$subscription->id}", 120);
+
+        if (! $lock->get()) {
+            return $this->result(false, 'A charge for this subscription is already in progress.', 409);
+        }
+
+        try {
+            $subscription->refresh();
+
+            if (! $subscription->isActive()) {
+                return $this->result(false, 'Payment links can only be sent for active subscriptions.', 422);
+            }
+
+            if ($subscription->monthly_price < 0.5) {
+                return $this->result(false, 'The monthly price is below the minimum card payment of $0.50.', 422);
+            }
+
+            $period_start = $this->ensureNextBillingDate($subscription);
+
+            if ($subscription->ends_at && $period_start->gt($subscription->ends_at)) {
+                return $this->result(false, 'This subscription ends before the next billing period, so there is nothing left to bill.', 422);
+            }
+
+            $paid_this_month = $this->findPaidChargeForMonth($subscription, $period_start);
+
+            if ($paid_this_month) {
+                return $this->result(false, "{$paid_this_month->periodLabel()} is already paid, so there is nothing to send.", 409, $paid_this_month);
+            }
+
+            $charge = $subscription->charges()
+                ->whereDate('period_start', $period_start->toDateString())
+                ->first()
+                ?? SeoSubscriptionCharge::create([
+                    'seo_package_subscription_id' => $subscription->id,
+                    'user_id'                     => $subscription->user_id,
+                    'period_start'                => $period_start->toDateString(),
+                    'period_end'                  => $subscription->periodEndFor($period_start)->toDateString(),
+                    'amount'                      => $subscription->monthly_price,
+                    'status'                      => SeoSubscriptionCharge::STATUS_PENDING,
+                    'trigger'                     => SeoSubscriptionCharge::TRIGGER_MANUAL,
+                ]);
+
+            $invoice = $this->resolvePeriodInvoice($subscription, $charge, $admin);
+
+            if ($invoice->status === 'paid') {
+                $this->markChargePaidExternally($subscription, $charge, $invoice);
+
+                return $this->result(false, "The {$charge->periodLabel()} invoice is already paid, so there is nothing to send.", 409, $charge->refresh());
+            }
+
+            return $this->deliverPaymentLink($subscription, $charge, $invoice, SeoSubscriptionCharge::TRIGGER_MANUAL, $admin, $send_email);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Public pay page of an invoice: /invoices/{unique_id}/pay?token=...
+     * The share key is created on first use. $force_sharing turns sharing
+     * back on when an admin had disabled it, because the admin explicitly
+     * chose to collect this invoice by payment link.
+     */
+    public function paymentLinkFor(Invoice $invoice, bool $force_sharing = false): ?string
+    {
+        $updates = [];
+
+        if (! $invoice->share_key) {
+            $updates['share_key'] = $this->generateShareKey();
+        }
+
+        if ($force_sharing && ! $invoice->sharing_enabled) {
+            $updates['sharing_enabled'] = true;
+        }
+
+        if ($updates) {
+            $invoice->forceFill($updates)->save();
+        }
+
+        if (! $invoice->sharing_enabled) {
+            return null;
+        }
+
+        return FrontendUrl::to('/invoices/' . $invoice->unique_id . '/pay?token=' . $invoice->share_key);
+    }
+
+    /**
+     * Link to pay the current, still open period. Shown to admins on the
+     * subscription page so they can copy it. Null when nothing is open.
+     */
+    public function currentPaymentLink(SeoPackageSubscription $subscription): ?array
+    {
+        if (! $subscription->isActive() || ! $subscription->next_billing_date) {
+            return null;
+        }
+
+        $charge = $subscription->charges()
+            ->whereDate('period_start', $subscription->next_billing_date->toDateString())
+            ->whereIn('status', SeoSubscriptionCharge::OPEN_STATUSES)
+            ->whereNotNull('invoice_id')
+            ->first();
+
+        $invoice = $charge?->invoice;
+
+        if (! $invoice || ! in_array($invoice->status, ['unpaid', 'overdue'], true) || ! $invoice->sharing_enabled || ! $invoice->share_key) {
+            return null;
+        }
+
+        return [
+            'url'            => $this->paymentLinkFor($invoice),
+            'charge_id'      => $charge->id,
+            'period_label'   => $charge->periodLabel(),
+            'amount'         => (float) $charge->amount,
+            'invoice_id'     => $invoice->id,
+            'invoice_number' => $invoice->invoice_number,
+            'sent_at'        => $charge->payment_link_sent_at?->toIso8601String(),
+            'sent_count'     => (int) $charge->payment_link_sent_count,
+        ];
+    }
+
+    /**
+     * Called when any invoice becomes paid (public payment link, the client
+     * portal, an admin marking it paid). When it is the invoice of an open
+     * subscription period, the period is marked paid and the schedule moves
+     * to the next month right away, instead of on the next billing run.
+     */
+    public function handleInvoicePaid(Invoice $invoice): void
+    {
+        $charge = SeoSubscriptionCharge::where('invoice_id', $invoice->id)
+            ->whereIn('status', SeoSubscriptionCharge::OPEN_STATUSES)
+            ->first();
+
+        if (! $charge) {
+            return;
+        }
+
+        // A charge or a manual "paid outside" is running for this
+        // subscription right now and records the payment itself.
+        $lock = Cache::lock("seo-subscription-billing:{$charge->seo_package_subscription_id}", 30);
+
+        if (! $lock->get()) {
+            return;
+        }
+
+        try {
+            $subscription = $charge->subscription;
+            $invoice      = $invoice->fresh();
+
+            if (! $subscription || ! $invoice || $invoice->status !== 'paid') {
+                return;
+            }
+
+            $was_payment_link = $charge->payment_link_sent_at !== null;
+
+            $this->markChargePaidExternally($subscription, $charge->refresh(), $invoice);
+
+            if ($was_payment_link) {
+                $this->notifyAdminsOfPaymentLinkPaid($subscription, $charge);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
     // ── Internals ───────────────────────────────────────────────────────────
+
+    /**
+     * True when this renewal is collected by payment link instead of a card:
+     * always for "payment_link", and for "card_or_payment_link" when the
+     * client has no valid card.
+     */
+    private function shouldCollectByPaymentLink(SeoPackageSubscription $subscription, ?PaymentProfile $payment_profile): bool
+    {
+        if ($subscription->usesPaymentLinkOnly()) {
+            return true;
+        }
+
+        return $subscription->canFallBackToPaymentLink() && ! $payment_profile;
+    }
+
+    /**
+     * Makes the period's invoice payable by link, emails it to the client
+     * when asked, and records it on the period. A period that is still
+     * pending becomes "awaiting payment"; a declined one keeps its status so
+     * the decline stays visible, the link is an extra way to pay.
+     */
+    private function deliverPaymentLink(
+        SeoPackageSubscription $subscription,
+        SeoSubscriptionCharge $charge,
+        Invoice $invoice,
+        string $trigger,
+        ?User $admin,
+        bool $send_email,
+    ): array {
+        $payment_url = $this->paymentLinkFor($invoice, true);
+        $is_reminder = (int) $charge->payment_link_sent_count > 0;
+        $period      = $charge->periodLabel();
+
+        $updates = [
+            'trigger'       => $charge->attempt_count > 0 ? $charge->trigger : $trigger,
+            'charged_by_id' => $admin?->id ?? $charge->charged_by_id,
+        ];
+
+        if (in_array($charge->status, [SeoSubscriptionCharge::STATUS_PENDING, SeoSubscriptionCharge::STATUS_AWAITING_PAYMENT], true)) {
+            $updates['status'] = SeoSubscriptionCharge::STATUS_AWAITING_PAYMENT;
+        }
+
+        if ($send_email) {
+            $updates['payment_link_sent_at']    = now();
+            $updates['payment_link_sent_count'] = (int) $charge->payment_link_sent_count + 1;
+        }
+
+        $charge->fill($updates)->save();
+
+        if ($send_email) {
+            $this->sendPaymentLinkEmail($subscription, $charge, $invoice, $payment_url, $is_reminder);
+
+            $actor_name = $admin ? ($admin->full_name ?: $admin->email) : 'System';
+
+            InvoiceHistory::create([
+                'invoice_id'     => $invoice->id,
+                'event'          => $is_reminder ? 'payment link resent' : 'payment link sent',
+                'description'    => ($trigger === SeoSubscriptionCharge::TRIGGER_AUTOMATIC
+                    ? "SEO subscription renewal for {$period}: invoice payment link emailed to the client."
+                    : "Invoice payment link for {$period} emailed to the client by {$actor_name}.")
+                    . ($is_reminder ? ' Sent as a reminder.' : ''),
+                'actor_id'       => $admin?->id,
+                'actor_name'     => $actor_name,
+                'actor_initials' => $this->buildInitials($actor_name),
+                'actor_type'     => $admin ? 'admin' : 'system',
+            ]);
+        }
+
+        if ($trigger === SeoSubscriptionCharge::TRIGGER_AUTOMATIC) {
+            $this->notifyAdminsOfPaymentLinkSent($subscription, $charge);
+        }
+
+        $client_email = $subscription->user?->email ?? 'the client';
+        $message      = $send_email
+            ? ($is_reminder
+                ? "Payment link for {$period} sent again to {$client_email}."
+                : "Payment link for {$period} sent to {$client_email}.")
+            : "Payment link for {$period} is ready to share. No email was sent.";
+
+        return [
+            ...$this->result(true, $message, 200, $charge->refresh()),
+            'payment_url'       => $payment_url,
+            'payment_link_sent' => $send_email,
+        ];
+    }
+
+    private function sendPaymentLinkEmail(
+        SeoPackageSubscription $subscription,
+        SeoSubscriptionCharge $charge,
+        Invoice $invoice,
+        ?string $payment_url,
+        bool $is_reminder,
+    ): void {
+        try {
+            $subscription->loadMissing('user');
+            $client = $subscription->user;
+
+            if (! $client || ! $client->email || ! $payment_url) {
+                return;
+            }
+
+            $due_date = $invoice->date_due ?? $charge->period_start;
+
+            SendEmailJob::dispatch(
+                new SeoSubscriptionPaymentLinkEmail(
+                    client_first_name: (string) ($client->first_name ?: ''),
+                    client_email:      $client->email,
+                    plan_name:         $subscription->displayPlanName(),
+                    amount:            '$' . $this->money((float) $invoice->total_amount),
+                    period_label:      $charge->periodLabel(),
+                    period_range:      $charge->period_start->format('M j, Y') . ' to ' . $charge->period_end->format('M j, Y'),
+                    item_name:         $charge->period_start->format('F') . ' - ' . $subscription->invoiceItemLabel(),
+                    invoice_number:    (string) $invoice->invoice_number,
+                    issued_date:       ($invoice->date_issued ?? now())->format('M j, Y'),
+                    due_date:          Carbon::parse($due_date)->format('M j, Y'),
+                    payment_url:       $payment_url,
+                    support_url:       FrontendUrl::to('/support'),
+                    is_reminder:       $is_reminder,
+                ),
+                $client->email,
+            );
+        } catch (\Throwable $e) {
+            logger()->warning("Failed to queue the SEO subscription payment link email for charge {$charge->id}", [
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function notifyAdminsOfPaymentLinkSent(SeoPackageSubscription $subscription, SeoSubscriptionCharge $charge): void
+    {
+        $client_name = $subscription->user?->full_name ?: ($subscription->user?->email ?? 'A client');
+
+        $this->notifyAdminsInApp(
+            $subscription,
+            "SEO subscription renewal for {$client_name} ({$charge->periodLabel()}, \${$this->money($charge->amount)}): the invoice payment link was emailed to the client.",
+        );
+    }
+
+    private function notifyAdminsOfPaymentLinkPaid(SeoPackageSubscription $subscription, SeoSubscriptionCharge $charge): void
+    {
+        $client_name = $subscription->user?->full_name ?: ($subscription->user?->email ?? 'A client');
+
+        $this->notifyAdminsInApp(
+            $subscription,
+            "{$client_name} paid the {$charge->periodLabel()} SEO subscription invoice (\${$this->money($charge->amount)}) with the payment link.",
+        );
+    }
+
+    private function notifyAdminsInApp(SeoPackageSubscription $subscription, string $message): void
+    {
+        try {
+            $recipients  = EmailNotificationSettingService::resolveAdminRecipients();
+            $admin_users = User::whereIn('email', array_column($recipients, 'email'))
+                ->where('is_active', true)
+                ->get();
+
+            foreach ($admin_users as $admin_user) {
+                $this->notification_service->createNotification(
+                    user: $admin_user,
+                    type: 'invoice',
+                    message: $message,
+                    extra: ['link' => '/admin/seo-packages-subscriptions/' . $subscription->id],
+                );
+            }
+        } catch (\Throwable $e) {
+            logger()->warning("Failed to notify admins about SEO subscription {$subscription->id}", [
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function generateShareKey(): string
+    {
+        do {
+            $key = Str::random(48);
+        } while (Invoice::where('share_key', $key)->exists());
+
+        return $key;
+    }
 
     /**
      * Moves next_billing_date past every month that is already paid and
@@ -870,7 +1271,13 @@ class SeoSubscriptionBillingService
         // failure only. When an admin charges manually they see the result
         // right away and decide whether to contact the client.
         if ($trigger === SeoSubscriptionCharge::TRIGGER_AUTOMATIC) {
-            if ($is_first || $charge->next_retry_at === null) {
+            $is_final_attempt = $charge->next_retry_at === null;
+
+            if ($is_final_attempt && $subscription->canFallBackToPaymentLink()) {
+                // No more retries: the client gets the invoice payment link
+                // instead, which also explains what to do.
+                $this->deliverPaymentLink($subscription->refresh(), $charge, $invoice, $trigger, null, true);
+            } elseif ($is_first || $is_final_attempt) {
                 $this->sendClientEmail($subscription->refresh(), SeoSubscriptionBillingEmail::VARIANT_PAYMENT_FAILED, $charge, $invoice);
             }
 
@@ -1038,6 +1445,12 @@ class SeoSubscriptionBillingService
         ?SeoSubscriptionCharge $charge = null,
         ?Invoice $invoice = null,
     ): void {
+        // Quiet subscriptions: the client gets no receipts, reminders or
+        // payment notices. Payment link emails are sent separately.
+        if (! $subscription->sendsClientEmails()) {
+            return;
+        }
+
         try {
             $subscription->loadMissing(['user', 'paymentProfile']);
             $client = $subscription->user;
@@ -1056,6 +1469,17 @@ class SeoSubscriptionBillingService
             $billing_date = $charge?->period_start ?? $subscription->next_billing_date ?? now();
             $period_end   = $charge?->period_end ?? $subscription->periodEndFor($billing_date);
 
+            // An unpaid invoice links to its public pay page, so the client
+            // can pay without logging in or saving a card.
+            $invoice_url = '';
+
+            if ($invoice) {
+                $invoice_url = ($invoice->status !== 'paid' ? $this->paymentLinkFor($invoice) : null)
+                    ?? FrontendUrl::to('/invoices/' . $invoice->unique_id);
+            }
+
+            $payment_mode = $this->shouldCollectByPaymentLink($subscription, $payment_profile) ? 'payment_link' : 'card';
+
             SendEmailJob::dispatch(
                 new SeoSubscriptionBillingEmail(
                     variant:           $variant,
@@ -1070,12 +1494,13 @@ class SeoSubscriptionBillingService
                     card_brand:        strtolower((string) ($payment_profile?->card_brand ?? '')),
                     card_label:        $card_label,
                     invoice_number:    $invoice ? (string) $invoice->invoice_number : '',
-                    invoice_url:       $invoice ? FrontendUrl::to('/invoices/' . $invoice->unique_id) : '',
+                    invoice_url:       $invoice_url,
                     failure_reason:    $variant === SeoSubscriptionBillingEmail::VARIANT_PAYMENT_FAILED ? SeoSubscriptionPaymentHealthService::clientFacingFailureReason($charge?->failure_code) : '',
                     next_retry_date:   $charge?->next_retry_at?->format('F j, Y') ?? '',
                     paid_at:           $charge?->paid_at?->format('F j, Y') ?? '',
                     billing_url:       FrontendUrl::to('/billing'),
                     support_url:       FrontendUrl::to('/support'),
+                    payment_mode:      $payment_mode,
                 ),
                 $client->email,
             );

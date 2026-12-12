@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin\SeoPackages;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\SeoPackages\CancelAdminSeoPackageSubscriptionRequest;
 use App\Http\Requests\Admin\SeoPackages\ChargeAdminSeoPackageSubscriptionRequest;
+use App\Http\Requests\Admin\SeoPackages\SendSeoSubscriptionPaymentLinkRequest;
 use App\Http\Requests\Admin\SeoPackages\StoreAdminSeoPackageSubscriptionRequest;
 use App\Http\Requests\Admin\SeoPackages\UpdateAdminSeoPackageSubscriptionRequest;
 use App\Http\Resources\AdminSeoPackageSubscriptionResource;
@@ -213,6 +214,15 @@ class AdminSeoPackageSubscriptionController extends Controller
                 'message'      => $paid_result['message'],
                 'paid_outside' => true,
             ];
+        } elseif ($request->boolean('send_payment_link_now')) {
+            $link_result = $this->billing_service->sendPaymentLink($subscription, Auth::user(), true);
+
+            $charge = [
+                'success'      => $link_result['success'],
+                'message'      => $link_result['message'],
+                'paid_outside' => false,
+                'payment_link' => true,
+            ];
         } elseif ($request->boolean('charge_now')) {
             $charge_result = $this->billing_service->chargeCurrentPeriod(
                 $subscription,
@@ -317,6 +327,37 @@ class AdminSeoPackageSubscriptionController extends Controller
         return $this->detailResponse($subscription, $result['message'], $charge);
     }
 
+    /**
+     * POST /api/admin/seo-packages/subscriptions/{id}/payment-link
+     *
+     * Emails the client the current period's invoice with a secure payment
+     * link (send_email true, the default), or only creates the link so the
+     * admin can copy it. Nothing is charged. Sending again is a reminder.
+     */
+    public function paymentLink(SendSeoSubscriptionPaymentLinkRequest $request, int $id): JsonResponse
+    {
+        $subscription = SeoPackageSubscription::find($id);
+
+        if (! $subscription) {
+            return response()->json(['message' => 'Subscription not found.'], 404);
+        }
+
+        $result = $this->billing_service->sendPaymentLink(
+            $subscription,
+            Auth::user(),
+            $request->has('send_email') ? $request->boolean('send_email') : true,
+        );
+
+        if (! $result['success']) {
+            return response()->json([
+                'message'    => $result['message'],
+                'error_code' => $result['status_code'] === 409 ? 'already_paid' : 'payment_link_not_allowed',
+            ], $result['status_code']);
+        }
+
+        return $this->detailResponse($subscription, $result['message'], $result['charge']);
+    }
+
     private function chargeError(string $message, string $error_code, int $status_code, ?SeoSubscriptionCharge $charge = null): JsonResponse
     {
         return response()->json([
@@ -384,6 +425,8 @@ class AdminSeoPackageSubscriptionController extends Controller
                 'failed_count'     => $charges->where('status', SeoSubscriptionCharge::STATUS_FAILED)->count(),
                 'upcoming'         => $this->billing_service->upcomingSchedule($subscription),
                 'card_on_file'     => (bool) $this->billing_service->resolvePaymentProfile($subscription),
+                // Link to pay the current open period, for the admin to copy.
+                'payment_link'     => $this->billing_service->currentPaymentLink($subscription),
                 // Unpaid invoices the admin can keep open or void when cancelling.
                 'open_invoices'    => $this->billing_service->openInvoices($subscription)
                     ->map(fn ($invoice) => [

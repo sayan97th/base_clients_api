@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Facades\DB;
 
 
 class Invoice extends Model
@@ -59,6 +60,28 @@ class Invoice extends Model
             'date_paid'        => 'datetime',
             'refunded_at'      => 'datetime',
         ];
+    }
+
+    protected static function booted(): void
+    {
+        // An SEO subscription period is settled as soon as its invoice is
+        // paid, whichever way it was paid (payment link, client portal, an
+        // admin marking it paid), so the schedule moves on right away.
+        static::updated(function (Invoice $invoice) {
+            if (! $invoice->wasChanged('status') || $invoice->status !== 'paid') {
+                return;
+            }
+
+            DB::afterCommit(function () use ($invoice) {
+                try {
+                    app(\App\Services\SeoSubscriptionBillingService::class)->handleInvoicePaid($invoice);
+                } catch (\Throwable $e) {
+                    logger()->warning("Failed to settle the SEO subscription period of invoice {$invoice->id}", [
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            });
+        });
     }
 
     /**

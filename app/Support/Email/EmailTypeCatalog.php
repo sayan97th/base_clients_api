@@ -25,6 +25,7 @@ use App\Mail\OrderStatusChangeMail;
 use App\Mail\OrderUpdateMail;
 use App\Mail\PaymentSuccessfulEmail;
 use App\Mail\SeoSubscriptionBillingEmail;
+use App\Mail\SeoSubscriptionPaymentLinkEmail;
 use App\Mail\ServiceVerificationEmail;
 use App\Mail\StaffInvitationMail;
 use App\Mail\TeamInvitationMail;
@@ -233,10 +234,17 @@ final class EmailTypeCatalog
         ],
         'seo_subscription_billing' => [
             'label'       => 'SEO subscription billing',
-            'description' => 'Sent to the client about their SEO subscription: a reminder before each renewal, the monthly payment confirmation, a notice when a payment fails and a request to add a card when none is left on file.',
+            'description' => 'Sent to the client about their SEO subscription: a reminder before each renewal, the monthly payment confirmation, a notice when a payment fails and a request to add a card when none is left on file. Only sent for subscriptions with client emails turned on.',
             'audience'    => self::AUDIENCE_CLIENT,
             'category'    => self::CATEGORY_BILLING,
             'classes'     => [SeoSubscriptionBillingEmail::class],
+        ],
+        'seo_subscription_payment_link' => [
+            'label'       => 'SEO subscription invoice payment link',
+            'description' => 'Sent to the client with the monthly SEO subscription invoice and a secure link to pay it with any card, no login needed. Sent on the renewal date for subscriptions billed by payment link, or when an admin sends the link.',
+            'audience'    => self::AUDIENCE_CLIENT,
+            'category'    => self::CATEGORY_BILLING,
+            'classes'     => [SeoSubscriptionPaymentLinkEmail::class],
         ],
         'invoice_reminder' => [
             'label'       => 'Invoice reminder',

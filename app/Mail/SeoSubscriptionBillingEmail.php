@@ -12,7 +12,8 @@ use Illuminate\Queue\SerializesModels;
  * Client emails for SEO subscription billing. One template, four moments:
  *   - payment_succeeded:      the monthly charge went through (receipt).
  *   - payment_failed:         the monthly charge was declined, action needed.
- *   - renewal_reminder:       heads up a few days before the card is charged.
+ *   - renewal_reminder:       heads up a few days before the card is charged,
+ *                             or before the invoice payment link is emailed.
  *   - payment_method_missing: the client removed their last card while the
  *                             subscription still renews automatically.
  */
@@ -44,6 +45,8 @@ class SeoSubscriptionBillingEmail extends Mailable
         public string $paid_at,
         public string $billing_url,
         public string $support_url,
+        /** "card" or "payment_link": how the upcoming renewal will be collected. */
+        public string $payment_mode = 'card',
     ) {
         $this->onQueue('emails');
     }

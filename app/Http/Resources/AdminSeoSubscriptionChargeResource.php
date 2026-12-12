@@ -25,6 +25,8 @@ class AdminSeoSubscriptionChargeResource extends JsonResource
             'last_attempt_at' => $this->last_attempt_at?->toIso8601String(),
             'next_retry_at'   => $this->next_retry_at?->toIso8601String(),
             'paid_at'         => $this->paid_at?->toIso8601String(),
+            'payment_link_sent_at'    => $this->payment_link_sent_at?->toIso8601String(),
+            'payment_link_sent_count' => (int) ($this->payment_link_sent_count ?? 0),
             'card_label'      => $this->card_label,
             'failure_code'    => $this->failure_code,
             'failure_message' => $this->failure_message,

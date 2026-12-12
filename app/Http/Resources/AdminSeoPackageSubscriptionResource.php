@@ -31,6 +31,8 @@ class AdminSeoPackageSubscriptionResource extends JsonResource
             'invoice_item_description' => $this->invoice_item_description,
 
             'auto_renew'               => (bool) $this->auto_renew,
+            'renewal_method'           => $this->renewalMethod(),
+            'client_emails_enabled'    => $this->sendsClientEmails(),
             'auto_renew_disabled_at'   => $this->auto_renew_disabled_at?->toIso8601String(),
             'billing_anchor_day'       => $this->billing_anchor_day,
             'next_billing_date'        => $this->next_billing_date?->toDateString(),

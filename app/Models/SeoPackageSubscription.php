@@ -23,6 +23,22 @@ class SeoPackageSubscription extends Model
     public const DEFAULT_INVOICE_ITEM_LABEL = 'SEO Services';
 
     /**
+     * How each monthly period is collected:
+     *   card                  charge the card on file.
+     *   card_or_payment_link  charge the card on file, or email an invoice
+     *                         payment link when the client has no valid card.
+     *   payment_link          always email an invoice payment link.
+     */
+    public const RENEWAL_METHOD_CARD              = 'card';
+    public const RENEWAL_METHOD_CARD_OR_LINK      = 'card_or_payment_link';
+    public const RENEWAL_METHOD_PAYMENT_LINK      = 'payment_link';
+    public const RENEWAL_METHODS                  = [
+        self::RENEWAL_METHOD_CARD,
+        self::RENEWAL_METHOD_CARD_OR_LINK,
+        self::RENEWAL_METHOD_PAYMENT_LINK,
+    ];
+
+    /**
      * Renewal reminder bounds. The admin can pick any number of days, capped
      * at the shortest month so a reminder never goes out before the previous
      * charge of a monthly subscription.
@@ -40,6 +56,8 @@ class SeoPackageSubscription extends Model
         'invoice_item_label',
         'invoice_item_description',
         'auto_renew',
+        'renewal_method',
+        'client_emails_enabled',
         'payment_profile_id',
         'billing_anchor_day',
         'next_billing_date',
@@ -62,6 +80,7 @@ class SeoPackageSubscription extends Model
             'cancelled_at'           => 'datetime',
             'monthly_price'          => 'float',
             'auto_renew'             => 'boolean',
+            'client_emails_enabled'  => 'boolean',
             'billing_anchor_day'     => 'integer',
             'next_billing_date'      => 'date',
             'reminder_days_before'   => 'integer',
@@ -103,6 +122,40 @@ class SeoPackageSubscription extends Model
     public function isCustomPricing(): bool
     {
         return $this->pricing_type === self::PRICING_CUSTOM;
+    }
+
+    /**
+     * Receipts, renewal reminders and payment failed notices. Payment link
+     * emails are not affected: that email is how the client pays.
+     */
+    public function sendsClientEmails(): bool
+    {
+        return (bool) ($this->client_emails_enabled ?? true);
+    }
+
+    public function renewalMethod(): string
+    {
+        return in_array($this->renewal_method, self::RENEWAL_METHODS, true)
+            ? $this->renewal_method
+            : self::RENEWAL_METHOD_CARD;
+    }
+
+    /** True when a card is never charged, only payment links are sent. */
+    public function usesPaymentLinkOnly(): bool
+    {
+        return $this->renewalMethod() === self::RENEWAL_METHOD_PAYMENT_LINK;
+    }
+
+    /** True when a missing card is not a problem: a payment link is sent instead. */
+    public function canFallBackToPaymentLink(): bool
+    {
+        return $this->renewalMethod() !== self::RENEWAL_METHOD_CARD;
+    }
+
+    /** True when renewals depend on a card on file and fail without one. */
+    public function requiresCardOnFile(): bool
+    {
+        return $this->renewalMethod() === self::RENEWAL_METHOD_CARD;
     }
 
     public function isPastDue(): bool

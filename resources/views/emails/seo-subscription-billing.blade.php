@@ -88,18 +88,30 @@
             ],
         ];
 
+        // Renewals collected by payment link: nothing is charged automatically,
+        // the client gets the invoice with a secure link on the renewal date.
+        $is_link_mode = ($payment_mode ?? 'card') === 'payment_link';
+
+        if ($is_link_mode) {
+            $themes['renewal_reminder']['subtitle'] = 'Your invoice arrives on ' . $billing_date;
+            $themes['renewal_reminder']['preview']  = 'On ' . $billing_date . ' we will email you the ' . $amount . ' invoice for your ' . $plan_name . ' subscription, with a secure payment link.';
+            $themes['renewal_reminder']['intro']    = 'this is a friendly reminder that your SEO subscription renews soon. On the renewal date we will email you the invoice with a secure link to pay it online, no card on file needed.';
+        }
+
         $theme = $themes[$variant] ?? $themes['renewal_reminder'];
 
         $is_card_missing = $variant === 'payment_method_missing';
         $is_attention    = $variant === 'payment_failed' || $is_card_missing;
 
-        $card_text = $is_card_missing ? 'No card on file' : ($card_label !== '' ? $card_label : 'Card on file');
+        $card_text = $is_card_missing
+            ? 'No card on file'
+            : ($is_link_mode && $variant === 'renewal_reminder' ? 'Invoice payment link' : ($card_label !== '' ? $card_label : 'Card on file'));
 
         $amount_caption = match ($variant) {
             'payment_succeeded' => 'Charged to ' . $card_text,
             'payment_failed'         => 'Amount due for ' . $period_label,
             'payment_method_missing' => 'Due on ' . $billing_date,
-            default                  => 'Will be charged to ' . $card_text,
+            default                  => $is_link_mode ? 'Invoice emailed on ' . $billing_date : 'Will be charged to ' . $card_text,
         };
 
         $details = array_values(array_filter([
@@ -110,7 +122,7 @@
             ['Payment method', $card_text],
             $invoice_number !== '' ? ['Invoice', '#' . $invoice_number] : null,
             $variant === 'payment_succeeded' && $next_billing_date !== '' ? ['Next payment', $next_billing_date] : null,
-            ['Billing', 'Monthly, renews automatically'],
+            ['Billing', $is_link_mode ? 'Monthly, invoice by email' : 'Monthly, renews automatically'],
         ]));
 
         if ($variant === 'payment_failed') {
@@ -123,6 +135,12 @@
             $steps = [
                 ['Add a new card', 'Open your billing page and add a credit or debit card. It takes less than a minute.'],
                 ['We charge it on the renewal date', 'On ' . $billing_date . ' we charge ' . $amount . ' to your new card and email you a receipt.'],
+                ['Your SEO work continues', 'Your ' . $plan_name . ' services keep running without interruption.'],
+            ];
+        } elseif ($variant === 'renewal_reminder' && $is_link_mode) {
+            $steps = [
+                ['We email your invoice', 'On ' . $billing_date . ' you get the ' . $amount . ' invoice with a secure payment link.'],
+                ['Pay it online', 'Open the link and pay with any credit or debit card, no login needed.'],
                 ['Your SEO work continues', 'Your ' . $plan_name . ' services keep running without interruption.'],
             ];
         } elseif ($variant === 'renewal_reminder') {
@@ -139,7 +157,7 @@
             'payment_failed'    => ['Pay invoice now', $invoice_url !== '' ? $invoice_url : $billing_url],
             'payment_succeeded'      => ['View invoice', $invoice_url !== '' ? $invoice_url : $billing_url],
             'payment_method_missing' => ['Add a payment method', $billing_url],
-            default                  => ['Review payment method', $billing_url],
+            default                  => $is_link_mode ? ['View billing', $billing_url] : ['Review payment method', $billing_url],
         };
 
         $secondary_action = match ($variant) {
@@ -354,7 +372,7 @@
                                                     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                                                         <tr>
                                                             <td style="font-size:14px;line-height:20px;font-weight:700;color:#111827;">
-                                                                {{ $variant === 'payment_succeeded' ? 'Total paid' : ($variant === 'payment_failed' ? 'Amount due' : ($is_card_missing ? 'Amount due on renewal' : 'Amount to be charged')) }}
+                                                                {{ $variant === 'payment_succeeded' ? 'Total paid' : ($variant === 'payment_failed' ? 'Amount due' : ($is_card_missing || $is_link_mode ? 'Amount due on renewal' : 'Amount to be charged')) }}
                                                             </td>
                                                             <td align="right" style="font-size:18px;line-height:22px;font-weight:800;color:{{ $brand_dark }};">
                                                                 {{ $amount }}
@@ -370,7 +388,7 @@
                                             @if ($is_card_missing)
                                                 Planning to change or end your plan?
                                             @elseif ($variant === 'renewal_reminder')
-                                                Want to change your card or have a question about your plan?
+                                                {{ $is_link_mode ? 'Have a question about your plan?' : 'Want to change your card or have a question about your plan?' }}
                                             @else
                                                 Questions about this payment?
                                             @endif

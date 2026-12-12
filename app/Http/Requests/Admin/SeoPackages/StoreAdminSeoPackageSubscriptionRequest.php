@@ -19,7 +19,8 @@ class StoreAdminSeoPackageSubscriptionRequest extends FormRequest
     protected function prepareForValidation(): void
     {
         $this->merge([
-            'pricing_type' => $this->input('pricing_type', SeoPackageSubscription::PRICING_PACKAGE),
+            'pricing_type'   => $this->input('pricing_type', SeoPackageSubscription::PRICING_PACKAGE),
+            'renewal_method' => $this->input('renewal_method', SeoPackageSubscription::RENEWAL_METHOD_CARD),
         ]);
     }
 
@@ -50,6 +51,11 @@ class StoreAdminSeoPackageSubscriptionRequest extends FormRequest
             'timezone'                 => ['nullable', 'string', 'max:64'],
             'ends_at'                  => ['nullable', 'date', 'after:starts_at'],
             'auto_renew'               => ['sometimes', 'boolean'],
+            // How each month is collected: card, card with a payment link
+            // fallback, or always an invoice payment link.
+            'renewal_method'           => ['required', Rule::in(SeoPackageSubscription::RENEWAL_METHODS)],
+            // Receipts, renewal reminders and payment notices for the client.
+            'client_emails_enabled'    => ['sometimes', 'boolean'],
             'payment_profile_id'       => [
                 'nullable',
                 'string',
@@ -57,6 +63,8 @@ class StoreAdminSeoPackageSubscriptionRequest extends FormRequest
             ],
             'reminder_days_before'     => ['nullable', 'integer', 'min:0', 'max:' . SeoPackageSubscription::MAX_REMINDER_DAYS],
             'charge_now'               => ['sometimes', 'boolean'],
+            // Email the first invoice with its payment link right away.
+            'send_payment_link_now'    => ['sometimes', 'boolean'],
             // The client already paid the first period another way (bank
             // transfer, check, a manual invoice). It is recorded as paid and
             // never charged again.
@@ -74,12 +82,15 @@ class StoreAdminSeoPackageSubscriptionRequest extends FormRequest
                     return;
                 }
 
-                $wants_card = $this->boolean('auto_renew') || $this->boolean('charge_now');
+                // Payment link renewals never need a card on file.
+                $renews_by_card = $this->boolean('auto_renew')
+                    && $this->input('renewal_method') === SeoPackageSubscription::RENEWAL_METHOD_CARD;
+                $wants_card     = $renews_by_card || $this->boolean('charge_now');
 
                 if ($wants_card && ! PaymentProfile::where('user_id', (int) $this->input('user_id'))->exists()) {
                     $validator->errors()->add(
                         'payment_profile_id',
-                        'This client has no card on file. Ask them to add a card in Billing, or turn off auto renew and charge manually later.'
+                        'This client has no card on file. Ask them to add a card in Billing, or send an invoice payment link each month instead.'
                     );
                 }
 
@@ -96,6 +107,22 @@ class StoreAdminSeoPackageSubscriptionRequest extends FormRequest
                         'charge_now',
                         'The first payment can only be charged now when the first billing date is today.'
                     );
+                }
+
+                if ($this->boolean('send_payment_link_now')) {
+                    if ($first_billing_date && ! BillingCalendar::isToday($first_billing_date, $timezone)) {
+                        $validator->errors()->add(
+                            'send_payment_link_now',
+                            'The first payment link can only be sent now when the first billing date is today.'
+                        );
+                    }
+
+                    if ($this->boolean('charge_now') || $this->boolean('first_period_paid_outside')) {
+                        $validator->errors()->add(
+                            'send_payment_link_now',
+                            'Choose one way to handle the first payment: charge now, send a payment link, or mark it as paid.'
+                        );
+                    }
                 }
 
                 if ($this->boolean('charge_now') && $this->boolean('first_period_paid_outside')) {
@@ -116,6 +143,7 @@ class StoreAdminSeoPackageSubscriptionRequest extends FormRequest
             'custom_price.min'               => 'The monthly amount must be at least $0.50.',
             'outside_payment_reference.max'  => 'The note can be at most 120 characters.',
             'payment_profile_id.exists'      => 'The selected card does not belong to this client.',
+            'renewal_method.in'              => 'Choose how the client pays each month.',
             'reminder_days_before.integer'   => 'The reminder must be a whole number of days.',
             'reminder_days_before.max'       => 'The reminder can be sent at most ' . SeoPackageSubscription::MAX_REMINDER_DAYS . ' days before the charge.',
         ];
